@@ -3,7 +3,16 @@ export interface RunCredentials {
   password?: string;
 }
 
-export interface QAStep {
+export interface RequirementSource {
+  _id: string;
+  sourceType: 'FRD' | 'BRD' | 'JIRA_TICKET';
+  title: string;
+  rawContent: string;
+  jiraKey?: string;
+  createdAt: string;
+}
+
+export interface TestCaseStep {
   stepNumber: number;
   description: string;
   actionType: 'navigate' | 'click' | 'type' | 'verify';
@@ -11,46 +20,39 @@ export interface QAStep {
   expectedOutcome: string;
 }
 
-export interface RunChecklistItem {
-  id: string;
+export interface TestCase {
+  _id: string;
+  title: string;
+  sourceIds: string[]; // references to RequirementSource
+  steps: TestCaseStep[];
+  status: 'not_run' | 'passed' | 'failed' | 'blocked';
+  createdAt: string;
+}
+
+export interface RunResultStep {
+  stepNumber: number;
   description: string;
-  status: 'pending' | 'passed' | 'failed';
-  feedback?: string;
+  status: 'success' | 'failed' | 'blocked' | 'warning' | 'pending';
+  screenshotRef?: string;
+  aiNote?: string;
 }
 
-export interface RunStep {
-  id: string;
-  action: string;
-  screenshot?: string;
-  status: 'success' | 'failed' | 'blocked' | 'failure';
-  timestamp: string;
-}
-
-export interface RequirementResult {
-  requirement: string;
-  observed: string;
-  matches: boolean;
-}
-
-export interface RunReport {
-  overallVerdict: 'pass' | 'fail' | 'partial';
-  confidenceScore: number;
-  requirementResults: RequirementResult[];
-  discrepancies: string[];
+export interface RunResult {
+  testCaseId: string;
+  status: 'not_run' | 'passed' | 'failed' | 'blocked';
+  steps: RunResultStep[];
 }
 
 export interface Run {
   _id: string;
-  title: string;
   targetUrl: string;
-  instructionsText: string;
-  documentFilename?: string;
   credentials?: RunCredentials;
   hasCredentials?: boolean;
-  generatedChecklist: QAStep[];
-  status: 'draft' | 'checklist_ready' | 'running' | 'completed' | 'failed';
-  steps: RunStep[];
-  report?: RunReport | null;
+  testCaseIds: string[]; // references to TestCase
+  status: 'running' | 'completed' | 'failed';
+  results: RunResult[];
+  startedAt?: string;
+  completedAt?: string;
   createdAt: string;
 }
 

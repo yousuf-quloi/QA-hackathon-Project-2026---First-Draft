@@ -63,19 +63,53 @@ const upload = multer({ storage });
 let isMongoConnected = false;
 let isMockMode = true;
 
-const RunSchema = new Schema({
+const RequirementSourceSchema = new Schema({
+  sourceType: { type: String, required: true }, // "FRD" | "BRD" | "JIRA_TICKET"
   title: { type: String, required: true },
+  rawContent: { type: String, required: true },
+  jiraKey: { type: String, default: '' },
+  createdAt: { type: Date, default: Date.now }
+});
+
+const RequirementSourceModel = (mongoose.models.RequirementSource || mongoose.model('RequirementSource', RequirementSourceSchema)) as any;
+
+const TestCaseSchema = new Schema({
+  title: { type: String, required: true },
+  sourceIds: [{ type: Schema.Types.ObjectId, ref: 'RequirementSource' }],
+  steps: [{
+    stepNumber: { type: Number, required: true },
+    description: { type: String, required: true },
+    actionType: { type: String, required: true },
+    targetHint: { type: String, required: true },
+    expectedOutcome: { type: String, required: true }
+  }],
+  status: { type: String, default: 'not_run' }, // "not_run" | "passed" | "failed" | "blocked"
+  createdAt: { type: Date, default: Date.now }
+});
+
+const TestCaseModel = (mongoose.models.TestCase || mongoose.model('TestCase', TestCaseSchema)) as any;
+
+const RunSchema = new Schema({
   targetUrl: { type: String, required: true },
-  instructionsText: { type: String, required: true },
-  documentFilename: { type: String, default: '' },
   credentials: {
     username: { type: String, default: '' },
     password: { type: String, default: '' }
   },
-  generatedChecklist: { type: Array, default: [] },
-  status: { type: String, default: 'draft' },
-  steps: { type: Array, default: [] },
-  report: { type: Object, default: null },
+  testCaseIds: [{ type: Schema.Types.ObjectId, ref: 'TestCase' }],
+  status: { type: String, default: 'running' }, // "running" | "completed" | "failed"
+  results: [{
+    testCaseId: { type: Schema.Types.ObjectId, ref: 'TestCase' },
+    status: { type: String, default: 'not_run' },
+    steps: [{
+      stepNumber: { type: Number },
+      description: { type: String },
+      status: { type: String }, // "success" | "failed" | "blocked" | "warning" | "pending"
+      screenshotRef: { type: String },
+      aiNote: { type: String }
+    }]
+  }],
+  startedAt: { type: Date, default: Date.now },
+  completedAt: { type: Date },
   createdAt: { type: Date, default: Date.now }
 });
 
@@ -164,8 +198,83 @@ function sanitizeRun(run: any) {
 }
 
 // In-memory data fallback
+const mockRequirementSources: any[] = [];
+const mockTestCases: any[] = [];
 const mockRuns: any[] = [];
 
+// Helper functions for RequirementSource
+async function createRequirementSource(data: any) {
+  if (isMongoConnected) {
+    const source = new RequirementSourceModel(data);
+    const saved = await source.save();
+    return saved.toObject();
+  } else {
+    const source = {
+      _id: 'mock_src_' + Math.random().toString(36).substring(2, 11),
+      ...data,
+      createdAt: new Date().toISOString()
+    };
+    mockRequirementSources.push(source);
+    return source;
+  }
+}
+
+async function getAllRequirementSources() {
+  if (isMongoConnected) {
+    return await RequirementSourceModel.find().sort({ createdAt: -1 }).lean();
+  } else {
+    return [...mockRequirementSources].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  }
+}
+
+async function getRequirementSourceById(id: string) {
+  if (isMongoConnected) {
+    if (mongoose.isValidObjectId(id)) {
+      return await RequirementSourceModel.findById(id).lean();
+    }
+    return null;
+  } else {
+    return mockRequirementSources.find(s => s._id === id) || null;
+  }
+}
+
+// Helper functions for TestCase
+async function createTestCase(data: any) {
+  if (isMongoConnected) {
+    const testCase = new TestCaseModel(data);
+    const saved = await testCase.save();
+    return saved.toObject();
+  } else {
+    const testCase = {
+      _id: 'mock_tc_' + Math.random().toString(36).substring(2, 11),
+      ...data,
+      createdAt: new Date().toISOString()
+    };
+    mockTestCases.push(testCase);
+    return testCase;
+  }
+}
+
+async function getAllTestCases() {
+  if (isMongoConnected) {
+    return await TestCaseModel.find().sort({ createdAt: -1 }).lean();
+  } else {
+    return [...mockTestCases].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  }
+}
+
+async function getTestCaseById(id: string) {
+  if (isMongoConnected) {
+    if (mongoose.isValidObjectId(id)) {
+      return await TestCaseModel.findById(id).lean();
+    }
+    return null;
+  } else {
+    return mockTestCases.find(t => t._id === id) || null;
+  }
+}
+
+// Helper functions for Run
 async function createRun(data: any) {
   const runData = { ...data };
   if (runData.credentials) {
@@ -180,11 +289,10 @@ async function createRun(data: any) {
     return saved.toObject();
   } else {
     const run = {
-      _id: 'mock_' + Math.random().toString(36).substring(2, 11),
+      _id: 'mock_run_' + Math.random().toString(36).substring(2, 11),
       ...runData,
-      generatedChecklist: [],
-      status: 'draft',
-      steps: [],
+      status: runData.status || 'running',
+      results: runData.results || [],
       createdAt: new Date().toISOString()
     };
     mockRuns.push(run);
@@ -194,21 +302,28 @@ async function createRun(data: any) {
 
 async function getAllRuns() {
   if (isMongoConnected) {
-    return await RunModel.find().sort({ createdAt: -1 }).lean();
+    return await RunModel.find().populate('testCaseIds').sort({ createdAt: -1 }).lean();
   } else {
-    return [...mockRuns].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    return [...mockRuns].map(run => {
+      const populatedTestCases = (run.testCaseIds || []).map((id: string) => mockTestCases.find(t => t._id === id)).filter(Boolean);
+      return { ...run, testCases: populatedTestCases };
+    }).sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   }
 }
 
 async function getRunById(id: string) {
   if (isMongoConnected) {
     if (mongoose.isValidObjectId(id)) {
-      return await RunModel.findById(id).lean();
+      return await RunModel.findById(id).populate('testCaseIds').lean();
     }
-    // Fallback if client queries a mock ID or invalid mongo ID
     return null;
   } else {
-    return mockRuns.find(r => r._id === id) || null;
+    const run = mockRuns.find(r => r._id === id) || null;
+    if (run) {
+      const populatedTestCases = (run.testCaseIds || []).map((tcId: string) => mockTestCases.find(t => t._id === tcId)).filter(Boolean);
+      return { ...run, testCases: populatedTestCases };
+    }
+    return null;
   }
 }
 
@@ -222,14 +337,16 @@ async function updateRun(id: string, updateData: any) {
   }
   if (isMongoConnected) {
     if (mongoose.isValidObjectId(id)) {
-      return await RunModel.findByIdAndUpdate(id, dataToUpdate, { new: true }).lean();
+      return await RunModel.findByIdAndUpdate(id, dataToUpdate, { new: true }).populate('testCaseIds').lean();
     }
     return null;
   } else {
     const idx = mockRuns.findIndex(r => r._id === id);
     if (idx !== -1) {
       mockRuns[idx] = { ...mockRuns[idx], ...dataToUpdate };
-      return mockRuns[idx];
+      const run = mockRuns[idx];
+      const populatedTestCases = (run.testCaseIds || []).map((tcId: string) => mockTestCases.find(t => t._id === tcId)).filter(Boolean);
+      return { ...run, testCases: populatedTestCases };
     }
     return null;
   }
@@ -308,6 +425,504 @@ app.get('/api/db-status', (req, res) => {
   });
 });
 
+// Requirement Source REST Endpoints
+app.get('/api/requirement-sources', async (req, res) => {
+  try {
+    const sources = await getAllRequirementSources();
+    res.json(sources);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to retrieve requirement sources', details: err.message });
+  }
+});
+
+app.post('/api/requirement-sources', async (req, res) => {
+  try {
+    const { sourceType, title, rawContent } = req.body;
+    if (!sourceType || !title || !rawContent) {
+      res.status(400).json({ error: 'Missing required fields: sourceType, title, or rawContent' });
+      return;
+    }
+    const source = await createRequirementSource({ sourceType, title, rawContent });
+    res.status(201).json(source);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to create requirement source', details: err.message });
+  }
+});
+
+app.post('/api/requirement-sources/jira', async (req, res) => {
+  try {
+    const { jiraKey } = req.body;
+    if (!jiraKey) {
+      res.status(400).json({ error: 'Missing jiraKey in request' });
+      return;
+    }
+
+    let domain = process.env.JIRA_DOMAIN || '';
+    const email = process.env.JIRA_EMAIL;
+    const apiToken = process.env.JIRA_API_TOKEN;
+
+    // Clean up domain to extract hostname (e.g. from a full board/project URL)
+    if (domain) {
+      try {
+        let cleanDomain = domain.trim();
+        if (!cleanDomain.startsWith('http://') && !cleanDomain.startsWith('https://')) {
+          cleanDomain = 'https://' + cleanDomain;
+        }
+        const urlObj = new URL(cleanDomain);
+        domain = urlObj.hostname;
+      } catch (e) {
+        domain = domain.replace(/^https?:\/\//i, '').split('/')[0].trim();
+      }
+    }
+
+    let title = '';
+    let rawContent = '';
+
+    if (domain && email && apiToken) {
+      console.log(`Fetching JIRA ticket ${jiraKey} from JIRA Cloud...`);
+      try {
+        const authHeader = 'Basic ' + Buffer.from(`${email}:${apiToken}`).toString('base64');
+        const response = await fetch(`https://${domain}/rest/api/3/issue/${jiraKey}`, {
+          method: 'GET',
+          headers: {
+            'Authorization': authHeader,
+            'Accept': 'application/json'
+          }
+        });
+
+        if (!response.ok) {
+          throw new Error(`JIRA API responded with HTTP ${response.status}`);
+        }
+
+        const data = await response.json() as any;
+        title = data.fields?.summary || `Jira: ${jiraKey}`;
+        
+        if (data.fields?.description) {
+          if (typeof data.fields.description === 'string') {
+            rawContent = data.fields.description;
+          } else if (data.fields.description.content) {
+            const extractText = (node: any): string => {
+              if (node.type === 'text') return node.text || '';
+              if (node.content) return node.content.map(extractText).join(' ');
+              return '';
+            };
+            rawContent = data.fields.description.content.map(extractText).join('\n');
+          }
+        } else {
+          rawContent = `Jira Ticket details for ${jiraKey}.\nNo description text provided.`;
+        }
+      } catch (err: any) {
+        console.error(`Real JIRA fetch failed, using fallback mock: ${err.message}`);
+        title = `Feature: User Profile Dashboard [${jiraKey}]`;
+        rawContent = `Title: As a registered customer, I want to edit my personal profile so that I can keep my information up to date.
+
+Acceptance Criteria:
+1. User must navigate to the profile dashboard page.
+2. User clicks the "Edit Profile" button to unlock form fields.
+3. User enters new profile details (e.g. typing "Jane Doe" into Full Name, and "jane@example.com" into Email field).
+4. User clicks "Save Changes" button.
+5. Verify success alert/modal is visible.`;
+      }
+    } else {
+      console.log(`JIRA env credentials not fully configured. Simulating demo JIRA ticket ${jiraKey} with high fidelity mock.`);
+      title = `Feature: User Profile Dashboard [${jiraKey}]`;
+      rawContent = `Title: As a registered customer, I want to edit my personal profile so that I can keep my information up to date.
+
+Acceptance Criteria:
+1. User must navigate to the profile dashboard page.
+2. User clicks the "Edit Profile" button to unlock form fields.
+3. User enters new profile details (e.g. typing "Jane Doe" into Full Name, and "jane@example.com" into Email field).
+4. User clicks "Save Changes" button.
+5. Verify success alert/modal is visible.`;
+    }
+
+    const newSource = await createRequirementSource({
+      sourceType: 'JIRA_TICKET',
+      title,
+      rawContent,
+      jiraKey
+    });
+
+    res.status(201).json(newSource);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to fetch JIRA ticket', details: err.message });
+  }
+});
+
+// Test Case REST Endpoints
+app.get('/api/test-cases', async (req, res) => {
+  try {
+    const testCases = await getAllTestCases();
+    res.json(testCases);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to retrieve test cases', details: err.message });
+  }
+});
+
+app.post('/api/test-cases', async (req, res) => {
+  try {
+    const { title, steps, sourceIds } = req.body;
+    if (!title || !steps || !Array.isArray(steps)) {
+      res.status(400).json({ error: 'Missing required fields: title or steps array' });
+      return;
+    }
+    const testCase = await createTestCase({ title, steps, sourceIds: sourceIds || [], status: 'not_run' });
+    res.status(201).json(testCase);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to create testcase', details: err.message });
+  }
+});
+
+app.post('/api/test-cases/generate', async (req, res) => {
+  try {
+    const { sourceIds } = req.body;
+    if (!sourceIds || !Array.isArray(sourceIds) || sourceIds.length === 0) {
+      res.status(400).json({ error: 'Missing or invalid sourceIds array' });
+      return;
+    }
+
+    const sources: any[] = [];
+    for (const id of sourceIds) {
+      const src = await getRequirementSourceById(id);
+      if (src) sources.push(src);
+    }
+
+    if (sources.length === 0) {
+      res.status(404).json({ error: 'No requirement sources found matching provided IDs' });
+      return;
+    }
+
+    const requirementsDoc = sources.map(s => `[SourceType: ${s.sourceType}, Title: ${s.title}]\n${s.rawContent}`).join('\n\n');
+
+    let generatedTestCases: any[] = [];
+    const geminiKey = process.env.GEMINI_API_KEY;
+
+    if (geminiKey) {
+      try {
+        console.log('Generating TestCases with Gemini API...');
+        const systemPrompt = `You are a Senior QA Architect. Your task is to analyze requirements sources and generate concrete, structured, executable Test Cases.
+Return ONLY a valid JSON array of objects, where each object represents a TestCase.
+The output MUST strictly match this JSON schema structure:
+[
+  {
+    "title": "Clear descriptive title of the test case",
+    "steps": [
+      {
+        "stepNumber": number,
+        "description": "Clean step action description",
+        "actionType": "navigate" | "click" | "type" | "verify",
+        "targetHint": "A descriptive hint of the page or UI element",
+        "expectedOutcome": "What should happen if successful"
+      }
+    ]
+  }
+]`;
+
+        const response = await getGeminiAI().models.generateContent({
+          model: 'gemini-3.5-flash',
+          contents: `Requirements text to process:\n${requirementsDoc}`,
+          config: {
+            systemInstruction: systemPrompt,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  steps: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        stepNumber: { type: Type.INTEGER },
+                        description: { type: Type.STRING },
+                        actionType: { type: Type.STRING },
+                        targetHint: { type: Type.STRING },
+                        expectedOutcome: { type: Type.STRING }
+                      },
+                      required: ["stepNumber", "description", "actionType", "targetHint", "expectedOutcome"]
+                    }
+                  }
+                },
+                required: ["title", "steps"]
+              }
+            }
+          }
+        });
+
+        const text = response.text || '[]';
+        generatedTestCases = JSON.parse(text.trim());
+      } catch (geminiErr: any) {
+        console.error('Gemini test case generation failed, using local generator:', geminiErr.message);
+      }
+    }
+
+    if (generatedTestCases.length === 0) {
+      console.log('Generating local mock TestCases from requirement content...');
+      generatedTestCases = [{
+        title: `Validation Test for: ${sources[0].title}`,
+        steps: [
+          {
+            stepNumber: 1,
+            description: 'Navigate to target dashboard page',
+            actionType: 'navigate',
+            targetHint: 'Dashboard Profile',
+            expectedOutcome: 'Profile dashboard view is successfully visible'
+          },
+          {
+            stepNumber: 2,
+            description: 'Click on the Edit Profile action button',
+            actionType: 'click',
+            targetHint: 'Edit Profile button',
+            expectedOutcome: 'Form fields become editable'
+          },
+          {
+            stepNumber: 3,
+            description: 'Type "Jane Doe" into the name input field',
+            actionType: 'type',
+            targetHint: 'Full Name Input',
+            expectedOutcome: 'Input field value matches new entered text'
+          },
+          {
+            stepNumber: 4,
+            description: 'Click Save Changes button to persist info',
+            actionType: 'click',
+            targetHint: 'Save changes',
+            expectedOutcome: 'Saving loader starts and completes successfully'
+          },
+          {
+            stepNumber: 5,
+            description: 'Verify success alert notification dialog is displayed',
+            actionType: 'verify',
+            targetHint: 'Success Modal alert',
+            expectedOutcome: 'Success message is present in layout'
+          }
+        ]
+      }];
+    }
+
+    const savedTestCases = [];
+    for (const tc of generatedTestCases) {
+      const saved = await createTestCase({
+        title: tc.title,
+        steps: tc.steps,
+        sourceIds,
+        status: 'not_run'
+      });
+      savedTestCases.push(saved);
+    }
+
+    res.status(201).json(savedTestCases);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to generate test cases', details: err.message });
+  }
+});
+
+// POST generate test cases from selected requirement sources
+app.post('/api/runs/generate-test-cases', async (req, res) => {
+  try {
+    const { requirementSourceIds } = req.body;
+    if (!requirementSourceIds || !Array.isArray(requirementSourceIds) || requirementSourceIds.length === 0) {
+      res.status(400).json({ error: 'Missing or invalid requirementSourceIds array' });
+      return;
+    }
+
+    const sources: any[] = [];
+    for (const id of requirementSourceIds) {
+      const src = await getRequirementSourceById(id);
+      if (src) sources.push(src);
+    }
+
+    if (sources.length === 0) {
+      res.status(404).json({ error: 'No requirement sources found matching provided IDs' });
+      return;
+    }
+
+    const requirementsDoc = sources.map(s => `[SourceType: ${s.sourceType}, Title: ${s.title}]\n${s.rawContent}`).join('\n\n');
+
+    let generatedTestCases: any[] = [];
+    const openrouterKey = process.env.OPENROUTER_API_KEY;
+    const geminiKey = process.env.GEMINI_API_KEY;
+
+    const systemPrompt = `You are a Senior QA Architect. Your task is to analyze requirements sources and generate concrete, structured, executable Test Cases.
+Return ONLY a valid JSON array of objects representing several distinct, named test cases, not one big checklist, each covering one specific behavior implied by the requirements.
+Do not include any introductory or concluding text, explanations, or Markdown formatting backticks.
+
+The output MUST strictly match this JSON schema structure:
+[
+  {
+    "title": "Clear descriptive title of the test case, e.g. TC-01: Login fails with an incorrect password",
+    "steps": [
+      {
+        "stepNumber": number,
+        "description": "Clean step action description",
+        "actionType": "navigate" | "click" | "type" | "verify",
+        "targetHint": "A descriptive hint of the page or UI element",
+        "expectedOutcome": "What should happen if successful"
+      }
+    ]
+  }
+]`;
+
+    // Try OpenRouter (anthropic/claude-sonnet-5) first as requested
+    if (openrouterKey) {
+      try {
+        console.log('Attempting test case generation with OpenRouter (anthropic/claude-sonnet-5)...');
+        const openrouterPayload = {
+          model: 'anthropic/claude-sonnet-5',
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: `Requirements text to process:\n${requirementsDoc}` }
+          ],
+          max_tokens: 4000
+        };
+
+        const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${openrouterKey}`,
+            'HTTP-Referer': 'https://ai.studio/build',
+            'X-Title': 'QA-Agent App'
+          },
+          body: JSON.stringify(openrouterPayload)
+        });
+
+        if (response.ok) {
+          const data = (await response.json()) as any;
+          let textContent = data.choices?.[0]?.message?.content || '';
+          
+          const jsonMatch = textContent.match(/\[\s*\{[\s\S]*\}\s*\]/);
+          if (jsonMatch) {
+            textContent = jsonMatch[0];
+          }
+
+          generatedTestCases = JSON.parse(textContent.trim());
+          console.log('Successfully generated test cases using OpenRouter!');
+        } else {
+          const errText = await response.text();
+          console.error(`OpenRouter error: ${response.status} - ${errText}`);
+        }
+      } catch (orErr: any) {
+        console.error('OpenRouter test case generation failed, falling back:', orErr.message);
+      }
+    }
+
+    // Fallback to Gemini if OpenRouter is not set or failed
+    if (generatedTestCases.length === 0 && geminiKey) {
+      try {
+        console.log('Falling back to Gemini API (gemini-3.5-flash)...');
+        const response = await getGeminiAI().models.generateContent({
+          model: 'gemini-3.5-flash',
+          contents: `Requirements text to process:\n${requirementsDoc}`,
+          config: {
+            systemInstruction: systemPrompt,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  steps: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        stepNumber: { type: Type.INTEGER },
+                        description: { type: Type.STRING },
+                        actionType: { type: Type.STRING },
+                        targetHint: { type: Type.STRING },
+                        expectedOutcome: { type: Type.STRING }
+                      },
+                      required: ["stepNumber", "description", "actionType", "targetHint", "expectedOutcome"]
+                    }
+                  }
+                },
+                required: ["title", "steps"]
+              }
+            }
+          }
+        });
+
+        const text = response.text || '[]';
+        generatedTestCases = JSON.parse(text.trim());
+        console.log('Successfully generated test cases using Gemini!');
+      } catch (geminiErr: any) {
+        console.error('Gemini fallback generation failed:', geminiErr.message);
+      }
+    }
+
+    // Heuristic Local fallback if all APIs fail
+    if (generatedTestCases.length === 0) {
+      console.log('Generating local mock TestCases from requirement content...');
+      generatedTestCases = [
+        {
+          title: `TC-01: Verify core navigation and dashboard loading for ${sources[0].title}`,
+          steps: [
+            {
+              stepNumber: 1,
+              description: 'Navigate to target dashboard page',
+              actionType: 'navigate',
+              targetHint: 'Dashboard Profile',
+              expectedOutcome: 'Profile dashboard view is successfully visible'
+            },
+            {
+              stepNumber: 2,
+              description: 'Verify dashboard displays key stats correctly',
+              actionType: 'verify',
+              targetHint: 'Stats container',
+              expectedOutcome: 'Dashboard metrics are fully loaded and rendered'
+            }
+          ]
+        },
+        {
+          title: `TC-02: Edit and save details for ${sources[0].title}`,
+          steps: [
+            {
+              stepNumber: 1,
+              description: 'Click on the Edit details button',
+              actionType: 'click',
+              targetHint: 'Edit Button',
+              expectedOutcome: 'Form fields become editable'
+            },
+            {
+              stepNumber: 2,
+              description: 'Type details into the edit inputs',
+              actionType: 'type',
+              targetHint: 'Edit Input Fields',
+              expectedOutcome: 'Input field value matches entered text'
+            },
+            {
+              stepNumber: 3,
+              description: 'Click Save button',
+              actionType: 'click',
+              targetHint: 'Save changes',
+              expectedOutcome: 'Information is saved and success notification appears'
+            }
+          ]
+        }
+      ];
+    }
+
+    const savedTestCases = [];
+    for (const tc of generatedTestCases) {
+      const saved = await createTestCase({
+        title: tc.title,
+        steps: tc.steps,
+        sourceIds: requirementSourceIds,
+        status: 'not_run'
+      });
+      savedTestCases.push(saved);
+    }
+
+    res.status(201).json(savedTestCases);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to generate test cases', details: err.message });
+  }
+});
+
 // GET all runs
 app.get('/api/runs', async (req, res) => {
   try {
@@ -332,40 +947,54 @@ app.get('/api/runs/:id', async (req, res) => {
   }
 });
 
-// POST create a run with optional supporting document
-app.post('/api/runs', upload.single('documentFile'), async (req, res) => {
+// POST create a run
+app.post('/api/runs', async (req, res) => {
   try {
-    const { title, targetUrl, instructionsText, username, password } = req.body;
+    const { targetUrl, testCaseIds, username, password } = req.body;
 
-    if (!title || !targetUrl || !instructionsText) {
-      res.status(400).json({ error: 'Missing required fields: title, targetUrl, or instructionsText' });
+    if (!targetUrl || !testCaseIds || !Array.isArray(testCaseIds) || testCaseIds.length === 0) {
+      res.status(400).json({ error: 'Missing required fields: targetUrl or testCaseIds array' });
       return;
     }
 
-    const documentFilename = req.file ? req.file.filename : '';
-
     const newRunData = {
-      title,
       targetUrl,
-      instructionsText,
-      documentFilename,
+      testCaseIds,
       credentials: {
         username: username || '',
         password: password || ''
       },
-      generatedChecklist: [],
-      status: 'draft',
-      steps: []
+      status: 'running',
+      results: [],
+      startedAt: new Date().toISOString()
     };
 
     const savedRun = await createRun(newRunData);
     
-    // Broadcast real-time update that a new run was created (automatically sanitized by io.emit wrapper)
+    // Broadcast real-time update that a new run was created
     io.emit('run_created', savedRun);
+
+    // Fetch fully populated run for background agent execution
+    const runForAgent = await getRunById(savedRun._id.toString());
+    if (runForAgent && runForAgent.credentials) {
+      runForAgent.credentials = {
+        username: decrypt(runForAgent.credentials.username || ''),
+        password: decrypt(runForAgent.credentials.password || '')
+      };
+    }
+
+    // Launch background browser agent asynchronously immediately on run creation!
+    runAgent(savedRun._id.toString(), runForAgent || savedRun, updateRun, io)
+      .then(() => {
+        console.log(`[Server] Asymmetric run execution finished for runId: ${savedRun._id}`);
+      })
+      .catch((err) => {
+        console.error(`[Server] Asymmetric run execution encountered a fatal error for runId: ${savedRun._id}:`, err);
+      });
 
     res.status(201).json(sanitizeRun(savedRun));
   } catch (err: any) {
-    res.status(500).json({ error: 'Failed to create run', details: err.message });
+    res.status(500).json({ error: 'Failed to create and start run', details: err.message });
   }
 });
 

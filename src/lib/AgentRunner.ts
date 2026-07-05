@@ -279,7 +279,7 @@ async function getPageElements(page: any) {
           index,
           tagName: el.tagName.toLowerCase(),
           type: (el as any).type || '',
-          text: el.textContent?.trim() || el.getAttribute('value') || '',
+          text: el.textContent?.trim() || el.getAttribute('value') || el.getAttribute('placeholder') || '',
           id: el.getAttribute('id') || '',
           name: el.getAttribute('name') || ''
         };
@@ -309,7 +309,7 @@ async function getPageSnapshot(page: any) {
       'select',
       'textarea',
       '[role="button"]',
-      '[role="link"]',
+      '[role="button"]',
       '[onclick]'
     ];
 
@@ -454,7 +454,7 @@ export async function runAgent(
   updateRunCallback: (id: string, updateData: any) => Promise<any>,
   io: any
 ) {
-  console.log(`[AgentRunner] Starting browser automation run for: ${runId}`);
+  console.log(`[AgentRunner] Starting browser automation run for execution session: ${runId}`);
   
   let browser;
   try {
@@ -504,7 +504,6 @@ Respond ONLY with a JSON object in this format:
   "submitButtonIndex": number | null
 }`;
 
-        // Try Gemini 3.5 Flash first
         if (geminiKey) {
           try {
             const rawResponse = await callGemini(systemPrompt, userContent, {
@@ -522,7 +521,6 @@ Respond ONLY with a JSON object in this format:
           }
         }
 
-        // Try OpenRouter as fallback
         if (!decision && openrouterKey) {
           try {
             const rawResponse = await callOpenRouter(systemPrompt, userContent, [
@@ -536,7 +534,6 @@ Respond ONLY with a JSON object in this format:
           }
         }
 
-        // Apply local heuristics if API failed or was omitted
         if (!decision) {
           decision = getLoginFormElementsLocal(inputs, buttons);
         }
@@ -548,323 +545,199 @@ Respond ONLY with a JSON object in this format:
 
           if (usernameIndex !== null && run.credentials.username) {
             await safeFill(page, `[data-qa-login-input="${usernameIndex}"]`, run.credentials.username);
-            await page.waitForTimeout(300);
           }
-
           if (passwordIndex !== null && run.credentials.password) {
             await safeFill(page, `[data-qa-login-input="${passwordIndex}"]`, run.credentials.password);
-            await page.waitForTimeout(300);
           }
+          await page.waitForTimeout(1000);
 
           if (submitButtonIndex !== null) {
-            console.log('[AgentRunner] Clicking submit button index:', submitButtonIndex);
-            await Promise.all([
-              page.waitForNavigation({ waitUntil: 'networkidle', timeout: 8000 }).catch(() => {}),
-              page.click(`[data-qa-login-button="${submitButtonIndex}"]`)
-            ]);
-            await page.waitForTimeout(3000);
+            await page.click(`[data-qa-login-button="${submitButtonIndex}"]`);
+            console.log('[AgentRunner] Clicked login submit button. Waiting for navigation...');
+            await page.waitForTimeout(4000);
           }
         }
-      } catch (loginErr: any) {
-        console.error('[AgentRunner] Login attempt encountered an error:', loginErr.message || loginErr);
+      } catch (loginErr) {
+        console.error('[AgentRunner] Intelligent login automated helper encountered an error:', loginErr);
       }
     }
 
-    // 4. Loop checklist steps
-    const checklist = run.generatedChecklist || [];
-    const executionSteps: any[] = [];
-    const maxSteps = Math.min(checklist.length, 20); // Cap at 20 steps as requested
+    // 4. Extract Test Cases to Execute
+    const testCases: any[] = [];
+    if (run.testCaseIds && run.testCaseIds.length > 0) {
+      for (const item of run.testCaseIds) {
+        if (typeof item === 'object' && item !== null && item._id) {
+          testCases.push(item);
+        }
+      }
+    }
+    if (testCases.length === 0 && run.testCases) {
+      testCases.push(...run.testCases);
+    }
 
-    console.log(`[AgentRunner] Running up to ${maxSteps} checklist steps.`);
+    console.log(`[AgentRunner] Found ${testCases.length} TestCases to execute in this session.`);
+    const results: any[] = [];
 
-    for (let i = 0; i < maxSteps; i++) {
-      const step = checklist[i];
-      console.log(`[AgentRunner] Executing step ${i + 1}/${maxSteps}: ${step.description}`);
+    // 5. Execute Test Cases Sequentially
+    for (const testCase of testCases) {
+      console.log(`[AgentRunner] Executing TestCase: ${testCase.title} (${testCase._id})`);
+      const tcResultSteps: any[] = [];
+      let testCaseStatus: 'passed' | 'failed' | 'blocked' = 'passed';
 
-      let currentSnapshot = null;
-      let aiDecision = null;
-      let stepStatus: 'success' | 'failed' | 'blocked' = 'success';
-      let actionTakenNote = '';
-
-      try {
-        // Take page snapshot
-        currentSnapshot = await getPageSnapshot(page);
+      for (let i = 0; i < (testCase.steps || []).length; i++) {
+        const step = testCase.steps[i];
+        console.log(`[AgentRunner] Executing Step ${step.stepNumber}: ${step.description}`);
         
-        const geminiKey = process.env.GEMINI_API_KEY;
-        const openrouterKey = process.env.OPENROUTER_API_KEY;
+        let stepStatus: 'success' | 'failed' | 'blocked' | 'warning' | 'pending' = 'success';
+        let actionTakenNote = '';
 
-        const systemPrompt = `You are a high-level browser automation controller. Your goal is to execute the current testing step on the page. Use the interactive elements list to click or type.`;
-        const userContent = `Current testing step description:
-"${step.description}"
+        try {
+          const currentSnapshot = await getPageSnapshot(page);
+          let aiDecision = null;
 
-Expected Outcome:
-"${step.expectedOutcome}"
-
-Current page URL: ${currentSnapshot.url}
-Current page Title: ${currentSnapshot.title}
-Page Visible Text excerpt:
-${currentSnapshot.visibleText}
-
-Interactive elements:
-${JSON.stringify(currentSnapshot.interactiveElements, null, 2)}
-
-Respond with a JSON object ONLY matching this format:
+          const systemPrompt = `You are an AI QA Web Agent. You need to execute a specific test case step on a live webpage.
+Analyze the current page snapshot and decide how to fulfill the objective.
+You must return ONLY a JSON object:
 {
-  "action": "click" | "type" | "navigate" | "verify" | "wait",
+  "action": "navigate" | "click" | "type" | "verify" | "wait",
   "elementIndex": number | null,
   "value": string | null,
-  "note": "brief note on action performed",
+  "note": "Description of why you took this action",
   "elementNotFound": boolean
 }`;
 
-        // Try Gemini 3.5 Flash first
-        if (geminiKey) {
-          try {
-            const rawResponse = await callGemini(systemPrompt, userContent, {
-              type: Type.OBJECT,
-              properties: {
-                action: { type: Type.STRING },
-                elementIndex: { type: Type.INTEGER },
-                value: { type: Type.STRING },
-                note: { type: Type.STRING },
-                elementNotFound: { type: Type.BOOLEAN }
-              },
-              required: ["action", "note", "elementNotFound"]
-            });
-            aiDecision = parseJsonResponse(rawResponse);
-            console.log(`[AgentRunner] Step ${i + 1} decision made by Gemini API.`);
-          } catch (geminiErr) {
-            console.warn('[AgentRunner] Gemini step execution failed. Trying OpenRouter...', geminiErr);
-          }
-        }
+          const userContent = `Testing step:
+${JSON.stringify(step)}
 
-        // Try OpenRouter as fallback
-        if (!aiDecision && openrouterKey) {
-          try {
-            const rawResponse = await callOpenRouter(systemPrompt, userContent, [
-              'anthropic/claude-3-haiku', // extremely reliable and fast
-              'anthropic/claude-sonnet-5'
-            ]);
-            aiDecision = parseJsonResponse(rawResponse);
-            console.log(`[AgentRunner] Step ${i + 1} decision made by OpenRouter API.`);
-          } catch (apiErr) {
-            console.warn('[AgentRunner] Checklist execution API failed. Falling back to local decision rules.', apiErr);
-          }
-        }
+Page Snapshot:
+${JSON.stringify(currentSnapshot, null, 2)}`;
 
-        if (!aiDecision) {
-          aiDecision = decideActionLocal(step, currentSnapshot);
-        }
-
-        console.log(`[AgentRunner] Step ${i + 1} Decision:`, aiDecision);
-
-        if (aiDecision.elementNotFound) {
-          stepStatus = 'blocked';
-          actionTakenNote = aiDecision.note || `Could not find element matching hint: "${step.targetHint}"`;
-        } else {
-          // Perform the action via Playwright
-          const { action, elementIndex, value } = aiDecision;
-          actionTakenNote = aiDecision.note || `Executed action: ${action}`;
-
-          if (action === 'navigate' && value) {
-            await page.goto(value, { waitUntil: 'networkidle', timeout: 15000 });
-            await page.waitForTimeout(2000);
-          } else if (action === 'click' && elementIndex !== null && elementIndex !== undefined) {
-            await page.click(`[data-qa-elem="${elementIndex}"]`);
-            await page.waitForTimeout(1500);
-          } else if (action === 'type' && elementIndex !== null && elementIndex !== undefined) {
-            await safeFill(page, `[data-qa-elem="${elementIndex}"]`, value || '');
-            await page.waitForTimeout(1000);
-          } else if (action === 'wait') {
-            await page.waitForTimeout(3000);
-          } else if (action === 'verify') {
-            await page.waitForTimeout(1000);
-          }
-        }
-      } catch (stepErr: any) {
-        console.error(`[AgentRunner] Error while processing step ${i + 1}:`, stepErr);
-        stepStatus = 'failed';
-        actionTakenNote = `Failed to execute: ${stepErr.message || stepErr}`;
-      }
-
-      // Capture screenshot (compressed JPEG to keep Mongoose doc size small and efficient)
-      let screenshotBase64 = '';
-      try {
-        const screenshotBuffer = await page.screenshot({ type: 'jpeg', quality: 50 });
-        screenshotBase64 = `data:image/jpeg;base64,${screenshotBuffer.toString('base64')}`;
-      } catch (screenErr) {
-        console.error('[AgentRunner] Screenshot capture failed:', screenErr);
-      }
-
-      const completedStep = {
-        id: `step_${Date.now()}_${i}`,
-        action: `${step.description} -> ${actionTakenNote}`,
-        screenshot: screenshotBase64,
-        status: stepStatus,
-        timestamp: new Date().toISOString()
-      };
-
-      executionSteps.push(completedStep);
-
-      // Emit SOCKET.IO step progress instantly to the run room
-      io.to(runId).emit('step_completed', {
-        runId: runId,
-        step: completedStep,
-        currentStepIndex: i,
-        totalSteps: maxSteps
-      });
-
-      // Update the database record on each completed step so the progress is immediately persistent
-      const currentRunState = await updateRunCallback(runId, {
-        steps: executionSteps,
-        status: 'running'
-      });
-
-      // Emit global run updated event
-      io.emit('run_updated', currentRunState);
-    }
-
-    // All steps finished. Generate the QA report.
-    console.log(`[AgentRunner] All steps finished for run ${runId}. Generating QA Report...`);
-    let docText = '';
-    try {
-      if (run.documentFilename) {
-        docText = await extractTextFromFile(run.documentFilename);
-      }
-    } catch (docErr) {
-      console.error('[AgentRunner] Error extracting document text for report:', docErr);
-    }
-
-    const reportSystemPrompt = `You are a Senior QA Director. Your task is to analyze the full execution logs of a browser automation test run alongside the original instructions and supporting requirements document, and compile a highly structured, accurate QA Evaluation Report in JSON format.
-
-You must return ONLY a valid JSON object matching this structure:
-{
-  "overallVerdict": "pass" | "fail" | "partial",
-  "confidenceScore": number, // 0 to 100 based on how thoroughly requirements were tested and verified
-  "requirementResults": [
-    {
-      "requirement": "Clean text of the requirement or testing instruction step",
-      "observed": "What was actually observed on the page during the run",
-      "matches": boolean // true if observed matches the requirement, false otherwise
-    }
-  ],
-  "discrepancies": [
-    "Clean plain-English description of anything that looked wrong, failed, or was blocked"
-  ]
-}
-
-Ensure there is no markdown styling, backticks, or wrapping text. Return ONLY the raw JSON string.`;
-
-    const reportUserContent = `Original Testing Instructions:
-${run.instructionsText}
-
-${docText ? `Supporting Document Text:\n${docText}` : ''}
-
-Target Application URL:
-${run.targetUrl}
-
-Execution Steps Log:
-${executionSteps.map((step, idx) => `Step ${idx + 1}:
-- Action/Description: ${step.action}
-- Status: ${step.status}
-- Timestamp: ${step.timestamp}`).join('\n\n')}`;
-
-    let report = null;
-    const openrouterKey = process.env.OPENROUTER_API_KEY;
-    const geminiKey = process.env.GEMINI_API_KEY;
-
-    if (openrouterKey) {
-      try {
-        console.log('[AgentRunner] Generating report with OpenRouter (anthropic/claude-sonnet-5)...');
-        const responseText = await callOpenRouter(reportSystemPrompt, reportUserContent, ['anthropic/claude-sonnet-5']);
-        report = parseJsonResponse(responseText);
-        console.log('[AgentRunner] Report successfully generated using OpenRouter (anthropic/claude-sonnet-5)!');
-      } catch (err: any) {
-        console.error('[AgentRunner] OpenRouter report generation failed:', err.message || err);
-      }
-    }
-
-    if (!report && geminiKey) {
-      try {
-        console.log('[AgentRunner] Generating report with Gemini (gemini-3.5-flash)...');
-        const rawResponse = await callGemini(reportSystemPrompt, reportUserContent, {
-          type: Type.OBJECT,
-          properties: {
-            overallVerdict: { type: Type.STRING },
-            confidenceScore: { type: Type.INTEGER },
-            requirementResults: {
-              type: Type.ARRAY,
-              items: {
+          const geminiKey = process.env.GEMINI_API_KEY;
+          if (geminiKey) {
+            try {
+              const rawResponse = await callGemini(systemPrompt, userContent, {
                 type: Type.OBJECT,
                 properties: {
-                  requirement: { type: Type.STRING },
-                  observed: { type: Type.STRING },
-                  matches: { type: Type.BOOLEAN }
-                },
-                required: ["requirement", "observed", "matches"]
-              }
-            },
-            discrepancies: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING }
+                  action: { type: Type.STRING },
+                  elementIndex: { type: Type.INTEGER },
+                  value: { type: Type.STRING },
+                  note: { type: Type.STRING },
+                  elementNotFound: { type: Type.BOOLEAN }
+                }
+              });
+              aiDecision = parseJsonResponse(rawResponse);
+            } catch (err) {
+              console.warn('[AgentRunner] Gemini testcase step execution decision failed.', err);
             }
-          },
-          required: ["overallVerdict", "confidenceScore", "requirementResults", "discrepancies"]
+          }
+
+          if (!aiDecision) {
+            aiDecision = decideActionLocal(step, currentSnapshot);
+          }
+
+          console.log(`[AgentRunner] Step ${i + 1} Decision:`, aiDecision);
+
+          if (aiDecision.elementNotFound) {
+            stepStatus = 'blocked';
+            actionTakenNote = aiDecision.note || `Could not find element matching hint: "${step.targetHint}"`;
+            testCaseStatus = 'blocked';
+          } else {
+            const { action, elementIndex, value } = aiDecision;
+            actionTakenNote = aiDecision.note || `Executed action: ${action}`;
+
+            if (action === 'navigate' && value) {
+              await page.goto(value, { waitUntil: 'networkidle', timeout: 15000 });
+              await page.waitForTimeout(2000);
+            } else if (action === 'click' && elementIndex !== null && elementIndex !== undefined) {
+              await page.click(`[data-qa-elem="${elementIndex}"]`);
+              await page.waitForTimeout(1500);
+            } else if (action === 'type' && elementIndex !== null && elementIndex !== undefined) {
+              await safeFill(page, `[data-qa-elem="${elementIndex}"]`, value || '');
+              await page.waitForTimeout(1000);
+            } else if (action === 'wait') {
+              await page.waitForTimeout(3000);
+            } else if (action === 'verify') {
+              await page.waitForTimeout(1000);
+            }
+          }
+        } catch (stepErr: any) {
+          console.error(`[AgentRunner] Error processing step ${i + 1}:`, stepErr);
+          stepStatus = 'failed';
+          actionTakenNote = `Failed to execute: ${stepErr.message || stepErr}`;
+          testCaseStatus = 'failed';
+        }
+
+        // Capture screenshot
+        let screenshotBase64 = '';
+        try {
+          const screenshotBuffer = await page.screenshot({ type: 'jpeg', quality: 50 });
+          screenshotBase64 = `data:image/jpeg;base64,${screenshotBuffer.toString('base64')}`;
+        } catch (screenErr) {
+          console.error('[AgentRunner] Screenshot capture failed:', screenErr);
+        }
+
+        tcResultSteps.push({
+          stepNumber: step.stepNumber,
+          description: `${step.description} -> ${actionTakenNote}`,
+          status: stepStatus,
+          screenshotRef: screenshotBase64,
+          aiNote: actionTakenNote
         });
-        report = parseJsonResponse(rawResponse);
-        console.log('[AgentRunner] Report successfully generated using Gemini!');
-      } catch (err: any) {
-        console.error('[AgentRunner] Gemini report generation failed:', err.message || err);
+
+        if (stepStatus === 'failed' && testCaseStatus !== 'blocked') {
+          testCaseStatus = 'failed';
+        } else if (stepStatus === 'blocked') {
+          testCaseStatus = 'blocked';
+        }
+
+        const currentResultObj = {
+          testCaseId: testCase._id,
+          status: testCaseStatus,
+          steps: tcResultSteps
+        };
+
+        const existingResultIdx = results.findIndex(r => r.testCaseId === testCase._id);
+        if (existingResultIdx !== -1) {
+          results[existingResultIdx] = currentResultObj;
+        } else {
+          results.push(currentResultObj);
+        }
+
+        // Emit instant socket event for step completed
+        io.to(runId).emit('step_completed', {
+          runId,
+          testCaseId: testCase._id,
+          step: tcResultSteps[tcResultSteps.length - 1],
+          currentStepIndex: tcResultSteps.length - 1,
+          totalSteps: testCase.steps.length
+        });
+
+        // Update run state dynamically
+        const currentRunState = await updateRunCallback(runId, {
+          results,
+          status: 'running'
+        });
+
+        io.emit('run_updated', currentRunState);
       }
     }
 
-    if (!report) {
-      console.log('[AgentRunner] All AI report generation failed. Generating local fallback report...');
-      const failedSteps = executionSteps.filter(s => s.status === 'failed' || s.status === 'blocked' || s.status === 'failure');
-      const discrepancies = failedSteps.map(s => s.action);
-      const requirementResults = (run.generatedChecklist || []).map((step: any) => {
-        const matchingStep = executionSteps.find(s => s.action.includes(step.description));
-        const status = matchingStep ? matchingStep.status : 'failed';
-        return {
-          requirement: step.description,
-          observed: matchingStep ? matchingStep.action : 'Step was not executed or failed early.',
-          matches: status === 'success'
-        };
-      });
-      const overallVerdict = failedSteps.length === 0 ? 'pass' : (failedSteps.length === executionSteps.length ? 'fail' : 'partial');
-      const confidenceScore = Math.round(((executionSteps.length - failedSteps.length) / Math.max(executionSteps.length, 1)) * 100);
-
-      report = {
-        overallVerdict,
-        confidenceScore,
-        requirementResults,
-        discrepancies
-      };
-    }
-
+    // Mark Run as completed with final results
     const finalRunState = await updateRunCallback(runId, {
       status: 'completed',
-      steps: executionSteps,
-      report
+      results,
+      completedAt: new Date().toISOString()
     });
 
     io.emit('run_updated', finalRunState);
-    console.log(`[AgentRunner] Run ${runId} completed with status: completed, and report successfully saved.`);
+    console.log(`[AgentRunner] Run execution session ${runId} successfully completed.`);
 
   } catch (globalErr: any) {
-    console.error('[AgentRunner] Global run execution failure:', globalErr);
-    // Mark as failed
+    console.error('[AgentRunner] Global run execution session failure:', globalErr);
     try {
       const failedState = await updateRunCallback(runId, {
         status: 'failed',
-        steps: [
-          {
-            id: `err_${Date.now()}`,
-            action: `Global automation run error: ${globalErr.message || globalErr}`,
-            status: 'failed',
-            timestamp: new Date().toISOString()
-          }
-        ]
+        completedAt: new Date().toISOString()
       });
       io.emit('run_updated', failedState);
     } catch (dbUpdateErr) {

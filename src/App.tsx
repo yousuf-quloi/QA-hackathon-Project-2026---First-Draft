@@ -6,7 +6,8 @@ import {
   ShieldAlert, 
   Database,
   Terminal,
-  RefreshCw
+  RefreshCw,
+  Layers
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { io } from 'socket.io-client';
@@ -16,10 +17,11 @@ import DBStatusBanner from './components/DBStatusBanner';
 import Dashboard from './components/Dashboard';
 import NewRunForm from './components/NewRunForm';
 import RunDetail from './components/RunDetail';
+import RequirementSources from './components/RequirementSources';
 
 export default function App() {
   const [runs, setRuns] = useState<Run[]>([]);
-  const [currentView, setCurrentView] = useState<'dashboard' | 'new-run' | 'detail'>('dashboard');
+  const [currentView, setCurrentView] = useState<'dashboard' | 'new-run' | 'detail' | 'requirements'>('dashboard');
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [loadingRuns, setLoadingRuns] = useState(true);
   const [runsError, setRunsError] = useState<string | null>(null);
@@ -156,6 +158,19 @@ export default function App() {
           </button>
 
           <button
+            onClick={() => { setCurrentView('requirements'); setSelectedRunId(null); }}
+            className={`w-full flex items-center gap-3 px-4 py-2.5 rounded-md font-medium text-sm transition-colors ${
+              currentView === 'requirements'
+                ? 'bg-indigo-50 text-indigo-700'
+                : 'text-slate-600 hover:bg-slate-50'
+            }`}
+            id="nav-tab-requirements"
+          >
+            <Layers size={18} />
+            Requirements
+          </button>
+
+          <button
             onClick={() => { setCurrentView('new-run'); setSelectedRunId(null); }}
             className={`w-full flex items-center gap-3 px-4 py-2.5 rounded-md font-medium text-sm transition-colors ${
               currentView === 'new-run'
@@ -189,11 +204,13 @@ export default function App() {
           <div>
             <h1 className="text-lg font-semibold text-slate-800">
               {currentView === 'dashboard' && 'Project Dashboard'}
+              {currentView === 'requirements' && 'Requirements Repository'}
               {currentView === 'new-run' && 'Configure New Run'}
               {currentView === 'detail' && 'Run Detail Snapshot'}
             </h1>
             <p className="text-xs text-slate-400">
               {currentView === 'dashboard' && 'Home / Dashboard'}
+              {currentView === 'requirements' && 'Home / Requirements'}
               {currentView === 'new-run' && 'Home / New Run'}
               {currentView === 'detail' && 'Home / Run Detail'}
             </p>
@@ -282,6 +299,21 @@ export default function App() {
                 <NewRunForm
                   onSuccess={handleCreateRunSuccess}
                   onCancel={() => setCurrentView('dashboard')}
+                  onNavigateToSources={() => setCurrentView('requirements')}
+                />
+              </motion.div>
+            )}
+
+            {currentView === 'requirements' && (
+              <motion.div
+                key="requirements"
+                initial={{ opacity: 0, y: 15 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -15 }}
+                transition={{ duration: 0.18 }}
+              >
+                <RequirementSources
+                  onNavigateToNewRun={() => setCurrentView('new-run')}
                 />
               </motion.div>
             )}
